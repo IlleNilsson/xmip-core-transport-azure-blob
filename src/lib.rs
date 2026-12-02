@@ -10,7 +10,10 @@
 //! the whole receive cycle, both only while it bears the `Etag` it was
 //! listed with — one refused stays where it lies and is not received again
 //! while its `Etag` is unchanged, one whose cycle failed stays for the next
-//! receive; a Send Location puts a Stream as a block blob.
+//! receive; a Send Location puts each Message as a block blob under its
+//! prefix, named as the file family names a file (`transport::file_name`;
+//! ADR-0024, amendment 2026-12-02): the name it was received under, else
+//! the Location's `name` pattern or its identifier.
 //! Both are Shared Key over plain HTTP/1.1 on a socket — `https://` with
 //! the `tls` feature, which is the http technology's TLS (ADR-0033).
 //!
@@ -37,8 +40,9 @@
 //! blob by its address.
 //!
 //! The origin URI is the blob in the protocol's own terms:
-//! `azure-blob://container/in/order-1.edi`. A send target is the same form,
-//! or a name alone in this transport's container.
+//! `azure-blob://container/in/order-1.edi`. A Send Location names the
+//! empty target, its container and prefix; a test or a tool names the same
+//! form as an origin, or a name alone in this transport's container.
 //!
 //! **Built with its `declaration` feature alone** the crate is
 //! [`declaration`].
@@ -72,7 +76,7 @@ use transport::error::{Result, protocol_error};
 #[cfg(feature = "default")]
 use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 #[cfg(feature = "default")]
-use transport::{ArrivalIdentity, NodeStart, claim::Claimant, listed::Claims};
+use transport::{ArrivalIdentity, NodeStart, claim::Claimant, file_name::Naming, listed::Claims};
 #[cfg(feature = "default")]
 use transport::{Arrived, Configured, Directions, ResourceClaim, Transport};
 #[cfg(feature = "default")]
@@ -99,6 +103,8 @@ pub struct AzureBlobTransport {
     container: String,
     key: String,
     prefix: String,
+    /// How a send names the blob it puts: its Location's `name` pattern.
+    naming: Naming,
     timeout: Option<Duration>,
     /// The connections kept to the service, shared by every client this
     /// makes.
@@ -124,6 +130,7 @@ impl AzureBlobTransport {
             container: container.to_string(),
             key: String::new(),
             prefix: String::new(),
+            naming: Naming::default(),
             timeout: None,
             connections: Connections::new(),
             claims: Claims::new(Claimant::process()),
@@ -138,7 +145,7 @@ impl AzureBlobTransport {
         self
     }
 
-    /// Receive only what is under `prefix` — `in/`, say.
+    /// Receive only what is under `prefix` — `in/`, say — and send under it.
     #[must_use]
     pub fn with_prefix(mut self, prefix: &str) -> Self {
         self.prefix = prefix.to_string();
@@ -177,7 +184,8 @@ impl AzureBlobTransport {
 
     /// Where a target names the container and blob itself —
     /// `azure-blob://container/blob` — or is a name alone in this
-    /// transport's container.
+    /// transport's container; the empty target, a Send Location's, names
+    /// the container alone.
     fn resolve<'a>(&'a self, target: &'a str) -> (&'a str, &'a str) {
         Target::under(Self::SCHEMES, target).map_or((&self.container, target), |named| {
             (named.authority(), named.path())
@@ -218,10 +226,16 @@ impl Transport for AzureBlobTransport {
         )
     }
 
+    /// One block blob, its name the prefix and the name the Message
+    /// carries, else the Location's pattern's or its identifier
+    /// ([`Naming::placed`]); the name a test or a tool gave, where it sent
+    /// bytes it holds. A blob of the name is written over.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
-        let bytes: &[u8] = &outgoing.gather()?;
-        let (container, blob) = self.resolve(target);
-        self.client()?.put(container, blob, bytes)
+        let (container, path) = self.resolve(target);
+        let blob = self
+            .naming
+            .placed(&outgoing, path, &self.prefix, container)?;
+        self.client()?.put(container, &blob, &outgoing.gather()?)
     }
 
     fn claims(&self) -> Option<&dyn ResourceClaim> {
@@ -238,6 +252,12 @@ impl Configured for AzureBlobTransport {
         Some(&mut self.timeout)
     }
 
+    /// The empty target: the container the Location's settings name, the
+    /// address the endpoint alone (ADR-0024, amendment 2026-12-02).
+    fn own_target(_address: &str) -> &str {
+        transport::destination::OWN
+    }
+
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         // The account key is the Location's secret (`secured_by`).
         let mut transport = Self::new(
@@ -248,6 +268,7 @@ impl Configured for AzureBlobTransport {
         if let Some(prefix) = settings.optional_text("prefix") {
             transport = transport.with_prefix(prefix);
         }
+        transport.naming = Naming::read(settings);
         Ok(transport)
     }
 
@@ -384,6 +405,62 @@ mod tests {
             panic!("the container is required");
         };
         assert!(refused.message.contains("\"container\""), "{refused}");
+        let named = [
+            text("account", "acct"),
+            text("container", "orders"),
+            text("name", "n"),
+        ];
+        let Err(refused) = AzureBlobTransport::open(endpoint, Applies::Receive, &named) else {
+            panic!("a Receive Location names nothing it writes");
+        };
+        assert!(refused.message.contains("\"name\""), "{refused}");
+    }
+
+    /// Two Messages sent to one Location land as two blobs under its
+    /// prefix, each under the name it was received under, and one carrying
+    /// none under the Location's pattern, as the file family names a file;
+    /// held bytes sent to the Location's own target name nothing, and are
+    /// refused before a request is made.
+    #[test]
+    fn each_message_is_put_under_its_own_name_in_the_prefix() {
+        use transport::file_name::received_as;
+        use xcore::settings::Given;
+        let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
+        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        let given = [
+            text("account", "acct"),
+            text("container", "orders"),
+            text("prefix", "out/"),
+            text("name", "order-{message}.edi"),
+        ];
+        let location = format!("azure-blob://http://{address}");
+        let near = AzureBlobTransport::open(&location, Applies::Send, &given)
+            .expect("built")
+            .with_key(KEY)
+            .timing_out_after(Duration::from_secs(2));
+        let far_end = serve(near.session().expect("base64"), listener, 3);
+        let (own, message) = (AzureBlobTransport::own_target(&location), "0199f0a1-7c2e");
+        for name in [Some("1.edi"), Some("2.edi"), None] {
+            let context = received_as(name);
+            let body = name.unwrap_or("patterned").as_bytes();
+            let outgoing = transport::Outgoing::held(body).carrying(&context);
+            near.send_from(own, outgoing.of_message(message))
+                .expect("put");
+        }
+        let refused = near.send(own, b"held").expect_err("names nothing");
+        assert!(refused.message.contains("names no file"), "{refused}");
+        let (session, events) = far_end.join().expect("thread");
+        let stored =
+            |blob: &str, bytes: &[u8]| Event::Stored(Taken::new(origin("orders", blob), bytes));
+        assert_eq!(
+            events,
+            [
+                stored("out/1.edi", b"1.edi"),
+                stored("out/2.edi", b"2.edi"),
+                stored(&format!("out/order-{message}.edi"), b"patterned"),
+            ]
+        );
+        assert_eq!(session.blobs().len(), 3, "none written over another");
     }
 
     fn serve(

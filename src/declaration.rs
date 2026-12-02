@@ -6,7 +6,8 @@ use xcore::settings::{Applies, Kind, Presence, Setting, Settings};
 /// Every setting a Location takes beyond its address, the Blob service
 /// endpoint, `https://<account>.blob.core.windows.net`. The account key is
 /// the Location's `secret`, a password secret the Administration Database
-/// keeps, never a setting.
+/// keeps, never a setting. A Send Location's `name` is the capability's
+/// pattern (`transport::file_name::PATTERN`).
 pub const SETTINGS: &Settings = &Settings {
     technology: env!("CARGO_PKG_NAME"),
     settings: &[
@@ -29,10 +30,11 @@ pub const SETTINGS: &Settings = &Settings {
             name: "prefix",
             kind: Kind::Text,
             presence: Presence::Optional,
-            meaning: "The name prefix a Receive Location takes blobs under, in/; the \
-                      whole container when left out.",
-            applies: Applies::Receive,
+            meaning: "The name prefix a Receive Location takes blobs under and a Send \
+                      Location puts each under, in/; the whole container when left out.",
+            applies: Applies::Both,
         },
+        transport::file_name::PATTERN,
         transport::configured::timeout(
             Applies::Both,
             None,
