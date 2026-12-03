@@ -20,12 +20,13 @@
 
 use std::time::Duration;
 
+use transport::Outgoing;
 use transport::error::{Result, protocol_error};
 use transport::listed::AsListed;
 
 use azure::shared_key::{self, Signer};
 use codec::percent::encode;
-use http::endpoint::{Connections, Offer};
+use http::endpoint::{Body, Connections, Offer};
 use http::status;
 use net::Endpoint;
 use net::http::{Request, Response};
@@ -136,13 +137,15 @@ impl Client {
         })
     }
 
-    /// Store `bytes` as the block blob at `blob` in `container`, over any
-    /// blob already there.
+    /// Store `body` as the block blob at `blob` in `container`, over any
+    /// blob already there, written as it is read: Shared Key signs its
+    /// length, never its bytes, so nothing of it is held to sign it.
     ///
     /// # Errors
-    /// Where the endpoint refused or could not be reached.
-    pub fn put(&self, container: &str, blob: &str, bytes: &[u8]) -> Result<()> {
-        self.call(block_blob(container, blob, bytes)).map(|_| ())
+    /// Where the endpoint refused or could not be reached, or `body` could
+    /// not be read.
+    pub fn put(&self, container: &str, blob: &str, body: &dyn Body) -> Result<()> {
+        judge(self.exchange_from(block_blob(container, blob), body)?).map(|_| ())
     }
 
     /// Store `bytes` as the block blob at `blob` in `container` where no
@@ -154,8 +157,8 @@ impl Client {
     /// Where the endpoint refused or could not be reached, or stored it
     /// without saying its `ETag`.
     pub fn put_new(&self, container: &str, blob: &str, bytes: &[u8]) -> Result<Option<String>> {
-        let request = block_blob(container, blob, bytes).header("If-None-Match", "*");
-        created(self.exchange(request)?)
+        let request = block_blob(container, blob).header("If-None-Match", "*");
+        created(self.exchange_from(request, &Outgoing::held(bytes))?)
     }
 
     fn call(&self, request: Request) -> Result<Response> {
@@ -163,13 +166,21 @@ impl Client {
     }
 
     /// `request` signed and sent, its answer as it came.
-    fn exchange(&self, request: Request) -> Result<Response> {
-        let signed = self.signer.sign(
+    fn exchange(&self, mut request: Request) -> Result<Response> {
+        let body = std::mem::take(&mut request.body);
+        self.exchange_from(request, &Outgoing::held(&body))
+    }
+
+    /// `request`'s head signed for `body`'s length and sent, `body` written
+    /// after it as it is read, and its answer as it came.
+    fn exchange_from(&self, request: Request, body: &dyn Body) -> Result<Response> {
+        let signed = self.signer.sign_sized(
             request.header("Host", &self.endpoint.authority()),
+            body.length(),
             &shared_key::now(),
         );
         self.connections
-            .exchange(&self.endpoint, self.timeout, Offer::Http11, &signed)
+            .exchange_from(&self.endpoint, self.timeout, Offer::Http11, &signed, body)
     }
 }
 
@@ -177,12 +188,11 @@ fn path(container: &str, blob: &str) -> String {
     format!("/{}/{}", encode(container, false), encode(blob, true))
 }
 
-/// A Put Blob of `bytes` as a block blob.
-fn block_blob(container: &str, blob: &str, bytes: &[u8]) -> Request {
+/// A Put Blob's head, its body a block blob written after it.
+fn block_blob(container: &str, blob: &str) -> Request {
     Request::new("PUT", path(container, blob))
         .header("Content-Type", "application/octet-stream")
         .header("x-ms-blob-type", "BlockBlob")
-        .body(bytes)
 }
 
 /// An `Etag` as `If-Match` carries it: quoted, as the service writes it in
@@ -267,7 +277,9 @@ mod tests {
         let client = Client::new(&format!("http://{address}"), "acct", KEY)
             .expect("endpoint")
             .timing_out_after(Duration::from_secs(2));
-        client.put("orders", "in/a b.edi", b"UNA").expect("put");
+        client
+            .put("orders", "in/a b.edi", &Outgoing::held(b"UNA"))
+            .expect("put");
         let stored = client.put_new("orders", "out/c.edi", b"UNB").expect("put");
         assert_eq!(stored.as_deref(), Some("\"0x2\""), "its ETag");
         let there = client.put_new("orders", "out/c.edi", b"UNC").expect("put");

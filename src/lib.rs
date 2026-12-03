@@ -221,21 +221,22 @@ impl Transport for AzureBlobTransport {
     }
 
     fn sending(&self) -> transport::Sending {
-        transport::Sending::Gathered(
-            "the HTTP client writes a request whole, its length counted from it",
+        transport::Sending::Streamed(
+            "Put Blob's body is written as it is read: Shared Key signs its length, not its bytes",
         )
     }
 
     /// One block blob, its name the prefix and the name the Message
     /// carries, else the Location's pattern's or its identifier
     /// ([`Naming::placed`]); the name a test or a tool gave, where it sent
-    /// bytes it holds. A blob of the name is written over.
+    /// bytes it holds. A blob of the name is written over, as the Message
+    /// is read.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let (container, path) = self.resolve(target);
         let blob = self
             .naming
             .placed(&outgoing, path, &self.prefix, container)?;
-        self.client()?.put(container, &blob, &outgoing.gather()?)
+        self.client()?.put(container, &blob, &outgoing)
     }
 
     fn claims(&self) -> Option<&dyn ResourceClaim> {
