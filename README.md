@@ -1,10 +1,10 @@
 # xmip-core-transport-azure-blob
 
-Azure Blob transport: Shared Key over the Blob REST API — list a prefix, get each blob and delete it once the runtime accepts it, put a Stream as a block blob — a container prefix is a Location. A technology of [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+Azure Blob transport: Shared Key over the Blob REST API — list a prefix, get each blob and delete it once the runtime accepts it, put a Stream as a block blob — a container prefix is a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-What a Shared Key request carries, `x-ms-date` and `x-ms-version`, comes from [xmip-core-transport-azure](https://github.com/IlleNilsson/xmip-core-transport-azure), where every Azure technology shares what Azure speaks over HTTP (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/IlleNilsson/xmip-core-transport-http).
+What a Shared Key request carries, `x-ms-date` and `x-ms-version`, comes from [xmip-core-transport-azure](https://github.com/xmip-io/xmip-core-transport-azure), where every Azure technology shares what Azure speaks over HTTP (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
 
-Each request is signed by the identity the Location presents (`Configured::FRAMES`, `Authorization`; `Configured::OWN`, Shared Key; ADR-0019 clause 3): its presenter is Shared Key's module, [xmip-core-authenticate-azure-shared-key](https://github.com/IlleNilsson/xmip-core-authenticate-azure-shared-key), handed in by the build and reached through `http::signed` (ADR-0068, amendment 2026-12-04; the owner, 2026-12-04: *Each authentication should be in its module aka repo*). A Location handed no identity sends unsigned. The far end (`Session`) admits each request through the `transport::admit::Admit` it is handed (`AzureBlobTransport::admitting`) and checks no signature itself; one handed none takes every request. This crate's tests sign and admit by stand-ins (`transport::stand_in`, `http::fixture::admitting`); the signature is tested in its module. Until 2026-12-04 the signer was `azure::shared_key`, both sides.
+Each request is signed by the identity the Location presents (`Configured::FRAMES`, `Authorization`; `Configured::OWN`, Shared Key; ADR-0019 clause 3): its presenter is Shared Key's module, [xmip-core-authenticate-azure-shared-key](https://github.com/xmip-io/xmip-core-authenticate-azure-shared-key), handed in by the build and reached through `http::signed` (ADR-0068, amendment 2026-12-04; the owner, 2026-12-04: *Each authentication should be in its module aka repo*). A Location handed no identity sends unsigned. The far end (`Session`) admits each request through the `transport::admit::Admit` it is handed (`AzureBlobTransport::admitting`) and checks no signature itself; one handed none takes every request. This crate's tests sign and admit by stand-ins (`transport::stand_in`, `http::fixture::admitting`); the signature is tested in its module. Until 2026-12-04 the signer was `azure::shared_key`, both sides.
 
 Requests go on connections kept between them (`http::endpoint::Connections`, offering HTTP/1.1): the transport holds them and hands them to every client it makes, so a call costs one exchange and not a connect, a TLS handshake and a `Connection: close`, as it did until 2026-09-27.
 
@@ -22,7 +22,7 @@ The get and the delete hold to the blob as it was listed (ADR-0024, amendment 20
 
 A receive's claim and an archive write with `Client::put_new`: Put Blob with `If-None-Match: *`, which never writes over a blob already there, and hands back the `ETag` it stored. The conditional-header tables answer it 412 where one is there, the service 409 `BlobAlreadyExists`; both say "there", and the blob is left as it was. A send still puts over what lies at its target. Microsoft's sources: [conditional headers](https://learn.microsoft.com/en-us/rest/api/storageservices/specifying-conditional-headers-for-blob-service-operations), [Get Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob), [Delete Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/delete-blob), [Put Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob), [error codes](https://learn.microsoft.com/en-us/rest/api/storageservices/blob-service-error-codes). Shared Key signs `If-Match` and `If-None-Match` among its standard headers. The session, the far end a test binds, holds every request to the condition it carries as the service does.
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/IlleNilsson/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
+A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
 
 ## What a send writes
 
@@ -48,4 +48,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.
