@@ -1,23 +1,27 @@
 //! The far end: enough of the Blob service to answer one Location, and what
 //! a test or the System Tests put on loopback.
 //!
-//! Not Azure. One session holds blobs in memory, verifies every request
-//! against one account key, and answers the four calls with the shapes the
-//! service answers them — the enumeration, the blob, the error with its
-//! code in the body and in `x-ms-error-code` — holding a get or a delete to
-//! the `If-Match` it carries and a put to its `If-None-Match: *`, as the
-//! service does. A Location that needs durability, leases or a second
-//! account talks to the service through [`crate::Client`].
+//! Not Azure. One session holds blobs in memory, admits every request
+//! through the [`Admit`] it is handed — the Shared Key mechanism's module
+//! behind the gates, where the build links it — and answers the four
+//! calls with the shapes the service answers them — the enumeration, the
+//! blob, the error with its code in the body and in `x-ms-error-code` —
+//! holding a get or a delete to the `If-Match` it carries and a put to its
+//! `If-None-Match: *`, as the service does. It checks no signature itself
+//! (`azure::signing::admitted`); until 2026-12-04 it verified one with
+//! `azure::shared_key`. A Location that needs durability, leases or a
+//! second account talks to the service through [`crate::Client`].
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::time::Duration;
 
 use transport::Taken;
+use transport::admit::Admit;
 use transport::error::Result;
 
 use crate::{origin, xml};
-use azure::shared_key::Signer;
 use codec::percent::decode;
 use http::server;
 use net::http::{Request, Response};
@@ -38,7 +42,8 @@ pub enum Event {
 }
 
 pub struct Session {
-    signer: Signer,
+    /// What admits each request; every request where it is handed none.
+    admit: Option<Arc<dyn Admit>>,
     blobs: BTreeMap<String, Vec<u8>>,
     /// Each blob's `Etag`: the count of writes this session had made when
     /// it was written, so one written again is tagged anew.
@@ -48,18 +53,18 @@ pub struct Session {
 }
 
 impl Session {
-    /// Answer requests signed as `account` with its key, base64.
-    ///
-    /// # Errors
-    /// Where `key_base64` is not base64.
-    pub fn new(account: &str, key_base64: &str) -> Result<Self> {
-        Ok(Self {
-            signer: Signer::new(account, key_base64)?,
+    /// Answer the requests `admit` admits, each by the mechanism its
+    /// `Authorization` names; every request, as an open container does,
+    /// where it is handed none.
+    #[must_use]
+    pub fn new(admit: Option<Arc<dyn Admit>>) -> Self {
+        Self {
+            admit,
             blobs: BTreeMap::new(),
             tags: BTreeMap::new(),
             writes: 0,
             timeout: None,
-        })
+        }
     }
 
     /// Give up on a client that stops mid-request after `timeout`.
@@ -91,7 +96,9 @@ impl Session {
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        if let Err(failure) = self.signer.verify(request) {
+        if let Some(admit) = &self.admit
+            && let Err(failure) = azure::signing::admitted(admit.as_ref(), request)
+        {
             return refused(403, "AuthenticationFailed", &failure.message);
         }
         let path = decode(&request.path);
@@ -231,14 +238,26 @@ fn refused(status: u16, code: &str, message: &str) -> (Event, Response) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use azure::signing::SHARED_KEY;
 
     const KEY: &str = "c2VjcmV0";
-    const AT: &str = "Tue, 08 Sep 2026 12:00:00 GMT";
+
+    /// A session admitting `acct` by the stand-in signing with [`KEY`]: the
+    /// signature is its mechanism's module's to test, the framing this
+    /// crate's (ADR-0068).
+    fn session() -> Session {
+        Session::new(Some(http::fixture::admitting(SHARED_KEY[0], "acct", KEY)))
+    }
+
+    /// `request` as the stand-in signs it with `key`.
+    fn signed_with(request: Request, key: &str) -> Request {
+        request
+            .header("Host", "blob.local")
+            .header("Authorization", &format!("SharedKey {key}"))
+    }
 
     fn signed(request: Request) -> Request {
-        Signer::new("acct", KEY)
-            .expect("base64")
-            .sign(request.header("Host", "blob.local"), AT)
+        signed_with(request, KEY)
     }
 
     fn listing(prefix: &str) -> Request {
@@ -250,7 +269,7 @@ mod tests {
 
     #[test]
     fn a_session_answers_in_azures_shapes_and_refuses_a_bad_signature() {
-        let mut session = Session::new("acct", KEY).expect("base64");
+        let mut session = session();
         let (event, response) = session.answer(&signed(Request::new("PUT", "/c/b").body(b"x")));
         assert_eq!(response.status, 201);
         assert_eq!(
@@ -283,12 +302,23 @@ mod tests {
             response.header_value("x-ms-error-code"),
             Some("BlobNotFound")
         );
-        let other = Signer::new("acct", "d3Jvbmc=")
-            .expect("base64")
-            .sign(Request::new("GET", "/c/b").header("Host", "blob.local"), AT);
+        let other = signed_with(Request::new("GET", "/c/b"), "d3Jvbmc=");
         let (event, response) = session.answer(&other);
         assert_eq!(event, Event::Refused("AuthenticationFailed".to_string()));
         assert_eq!(response.status, 403);
+        let unsigned = Request::new("GET", "/c/b").header("Host", "blob.local");
+        let (event, response) = session.answer(&unsigned);
+        assert_eq!(event, Event::Refused("AuthenticationFailed".to_string()));
+        assert!(
+            response.text().expect("text").contains("no Authorization"),
+            "refused in words"
+        );
+        let (event, _) = Session::new(None).answer(&unsigned);
+        assert_eq!(
+            event,
+            Event::Refused("BlobNotFound".to_string()),
+            "a session handed nothing to admit by takes every request"
+        );
         let (_, response) = session.answer(&signed(Request::new("GET", "/")));
         assert_eq!(response.status, 400);
         let (_, response) = session.answer(&signed(Request::new("GET", "/c")));
@@ -300,7 +330,7 @@ mod tests {
 
     #[test]
     fn a_session_holds_a_request_to_the_condition_it_carries() {
-        let mut session = Session::new("acct", KEY).expect("base64");
+        let mut session = session();
         let create = || {
             Request::new("PUT", "/c/b")
                 .header("If-None-Match", "*")

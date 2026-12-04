@@ -26,9 +26,19 @@
 //!
 //! The endpoint, HTTP itself, the RFC 1123 date and the judgment of an
 //! answer come from the http technology, the percent-encoding from `net`,
-//! Shared Key from the Azure crate, the flat XML scan from the capability (ADR-0044).
-//! Shared Key lived here until the owner's ruling of 2026-09-22 put what
-//! Azure speaks in the Azure crate.
+//! what a Shared Key request carries from the Azure crate, the flat XML
+//! scan from the capability (ADR-0044). Shared Key lived here until the
+//! owner's ruling of 2026-09-22 put what Azure speaks in the Azure crate.
+//!
+//! **Each request is signed by the identity the Location presents**
+//! (`Configured::FRAMES`, `Configured::OWN`; ADR-0019 clause 3): its
+//! presenter is Shared Key's module, xmip-core-authenticate-azure-shared-key,
+//! handed in by the build and reached through `http::signed`, the account
+//! key read as each request is made. The far end ([`Session`]) admits each
+//! request through the `transport::admit::Admit` it is handed
+//! ([`AzureBlobTransport::admitting`]) and checks no signature itself; this
+//! crate's tests sign and admit by stand-ins (ADR-0068). Until 2026-12-04
+//! the signer was `azure::shared_key`, both sides.
 //!
 //! **One node receives a blob** (ADR-0024, amendment 2026-11-20): a receive
 //! claims each blob it hands over by putting `<name>.xmip-claim` beside it
@@ -61,6 +71,8 @@ pub mod xml;
 #[cfg(feature = "default")]
 use std::net::TcpListener;
 #[cfg(feature = "default")]
+use std::sync::Arc;
+#[cfg(feature = "default")]
 use std::time::Duration;
 
 #[cfg(feature = "default")]
@@ -80,20 +92,18 @@ use transport::{ArrivalIdentity, NodeStart, claim::Claimant, file_name::Naming, 
 #[cfg(feature = "default")]
 use transport::{Arrived, Configured, Directions, ResourceClaim, Transport};
 #[cfg(feature = "default")]
-use transport::{listening::Listening, socket};
+use transport::{admit::Admit, listening::Listening, socket};
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
-/// What the loopback pair agrees on: one account with its key in base64
-/// as the portal shows it, one container, one blob put there.
+/// What the loopback pair agrees on: one account, one container, one blob
+/// put there.
 #[cfg(feature = "default")]
 const LOOPBACK_ACCOUNT: &str = "probe";
 #[cfg(feature = "default")]
 const LOOPBACK_CONTAINER: &str = "probe";
 #[cfg(feature = "default")]
 const LOOPBACK_BLOB: &str = "probe.bin";
-#[cfg(feature = "default")]
-const LOOPBACK_KEY: &str = "cHJvYmU=";
 
 #[cfg(feature = "default")]
 #[derive(Clone)]
@@ -101,7 +111,6 @@ pub struct AzureBlobTransport {
     endpoint: String,
     account: String,
     container: String,
-    key: String,
     prefix: String,
     /// How a send names the blob it puts: its Location's `name` pattern.
     naming: Naming,
@@ -112,10 +121,13 @@ pub struct AzureBlobTransport {
     /// The claims this Location makes, and the blobs it refused and left
     /// in the container, each with its `Etag`; a clone shares them.
     claims: Claims,
-    /// The secret a Location names, the account key Shared Key signs with,
-    /// read at each request (ADR-0019, amendment 2026-10-29; ADR-0015,
-    /// amendment 2026-11-25); `key` where it names none.
-    secret: Option<transport::Secured>,
+    /// The identity a Location presents, the account key Shared Key signs
+    /// with its own secret, read at each request (ADR-0019, amendment
+    /// 2026-10-29; ADR-0015, amendment 2026-11-25); unsigned where it is
+    /// handed none.
+    presenting: Option<transport::Presenting>,
+    /// What the far end this transport stands admits each request through.
+    admit: Option<Arc<dyn Admit>>,
 }
 
 #[cfg(feature = "default")]
@@ -128,20 +140,23 @@ impl AzureBlobTransport {
             endpoint: endpoint.into(),
             account: account.to_string(),
             container: container.to_string(),
-            key: String::new(),
             prefix: String::new(),
             naming: Naming::default(),
             timeout: None,
             connections: Connections::new(),
             claims: Claims::new(Claimant::process()),
-            secret: None,
+            presenting: None,
+            admit: None,
         }
     }
 
-    /// Sign with this account key, base64 as the portal shows it.
+    /// The far end this transport stands ([`Self::session`]) admitting each
+    /// request through `admit`: the Shared Key mechanism's module behind
+    /// the gates, where the build links it. One handed none takes every
+    /// request.
     #[must_use]
-    pub fn with_key(mut self, key_base64: &str) -> Self {
-        self.key = key_base64.to_string();
+    pub fn admitting(mut self, admit: Arc<dyn Admit>) -> Self {
+        self.admit = Some(admit);
         self
     }
 
@@ -152,16 +167,14 @@ impl AzureBlobTransport {
         self
     }
 
-    /// The client this transport speaks through, signing with the account
-    /// key the Location's secret holds, read now, or this transport's own
-    /// where it names none.
+    /// The client this transport speaks through, each request signed by
+    /// the identity the Location presents, its secret read as the request
+    /// is made; unsigned where it is handed none.
     ///
     /// # Errors
-    /// Where the endpoint is not an HTTP URL, the secret is not set or not
-    /// a password, or the key is not base64.
+    /// Where the endpoint is not an HTTP URL.
     pub fn client(&self) -> Result<Client> {
-        let key = transport::secured::presented(self.secret.as_ref(), &self.key, self.name())?;
-        let client = Client::new(&self.endpoint, &self.account, &key)?;
+        let client = Client::new(&self.endpoint, &self.account, self.presenting.clone())?;
         let client = client.sharing(self.connections.clone());
         Ok(match self.timeout {
             Some(timeout) => client.timing_out_after(timeout),
@@ -169,17 +182,16 @@ impl AzureBlobTransport {
         })
     }
 
-    /// A far end that holds this transport's account and key, for a test
-    /// or the System Tests to run on loopback.
-    ///
-    /// # Errors
-    /// Where the key is not base64.
-    pub fn session(&self) -> Result<Session> {
-        let session = Session::new(&self.account, &self.key)?;
-        Ok(match self.timeout {
+    /// A far end admitting through what this transport was handed
+    /// ([`Self::admitting`]), for a test or the System Tests to run on
+    /// loopback.
+    #[must_use]
+    pub fn session(&self) -> Session {
+        let session = Session::new(self.admit.clone());
+        match self.timeout {
             Some(timeout) => session.timing_out_after(timeout),
             None => session,
-        })
+        }
     }
 
     /// Where a target names the container and blob itself —
@@ -260,7 +272,7 @@ impl Configured for AzureBlobTransport {
     }
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
-        // The account key is the Location's secret (`secured_by`).
+        // The account key is the Location's secret (`presenting`).
         let mut transport = Self::new(
             address,
             settings.text("account"),
@@ -290,11 +302,18 @@ impl Configured for AzureBlobTransport {
         Ok(self)
     }
 
-    /// The account key the Location's secret holds, as the `account`
-    /// setting's, read at each request: its sends, and its receive's
-    /// listings, gets, claims and deletes, each signed with Shared Key.
-    fn secured_by(mut self, secret: transport::Secured) -> Result<Self> {
-        self.secret = Some(secret);
+    /// Blob Storage takes a request's signature in `Authorization`.
+    const FRAMES: &'static [transport::Frame] = azure::signing::FRAMES;
+
+    /// The Location's own secret is the account key, signing by Shared Key.
+    const OWN: &'static [transport::Form] = azure::signing::SHARED_KEY;
+
+    /// The identity the Location presents — its account key, as the
+    /// `account` setting's — read at each request: its sends, and its
+    /// receive's listings, gets, claims and deletes, each signed by its
+    /// presenter.
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        self.presenting = Some(presenting);
         Ok(self)
     }
 }
@@ -311,13 +330,13 @@ pub fn origin(container: &str, blob: &str) -> String {
 
 #[cfg(feature = "default")]
 impl AzureBlobTransport {
-    /// Both ends on this machine: an ephemeral local port, one account key
-    /// the far end expects and the near end signs with, the loopback
-    /// timeout.
+    /// Both ends on this machine: an ephemeral local port, one account, the
+    /// loopback timeout. The far end takes every request until it is handed
+    /// what admits one ([`Self::admitting`]), and the near end signs only
+    /// where it presents an identity.
     #[must_use]
     pub fn loopback() -> Self {
         Self::new("http://127.0.0.1:0", LOOPBACK_ACCOUNT, LOOPBACK_CONTAINER)
-            .with_key(LOOPBACK_KEY)
             .timing_out_after(LOOPBACK_TIMEOUT)
     }
 }
@@ -334,7 +353,7 @@ impl Loopback for AzureBlobTransport {
     /// connection per call, so the session serves one request at a time
     /// until one stored.
     fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        let mut session = self.session()?;
+        let mut session = self.session();
         Ok(Box::new(Listening::new(
             move |listener: &TcpListener| loop {
                 match session.serve_one(listener)? {
@@ -363,19 +382,36 @@ impl Loopback for AzureBlobTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use azure::signing::SHARED_KEY;
     use std::assert_matches;
     use std::io::Read as _;
     use std::thread::JoinHandle;
     use transport::Taken;
+    use transport::secured::Kept;
     use xcore::settings::Applies;
 
     const KEY: &str = "c2VjcmV0";
 
-    fn node(endpoint: &str, key: &str) -> AzureBlobTransport {
+    /// A Location of `acct`'s `orders` container, under `in/`, signing
+    /// nothing; its far end takes every request.
+    fn node(endpoint: &str) -> AzureBlobTransport {
         AzureBlobTransport::new(endpoint, "acct", "orders")
-            .with_key(key)
             .with_prefix("in/")
             .timing_out_after(Duration::from_secs(2))
+    }
+
+    /// The account key `key`, the Location's own secret, presented by the
+    /// capability's stand-in: the signature is its mechanism's module's to
+    /// test, the framing this crate's (ADR-0068).
+    fn presenting(key: &str) -> transport::Presenting {
+        let kept = Arc::new(Kept::default());
+        kept.set("partner-x.blob", xcore::SecretKind::Password, key);
+        kept.presenting_in("partner-x.blob", SHARED_KEY)
+    }
+
+    /// What admits a request the stand-in signed as `acct` with `key`.
+    fn admitting(key: &str) -> Arc<dyn Admit> {
+        http::fixture::admitting(SHARED_KEY[0], "acct", key)
     }
 
     #[test]
@@ -401,7 +437,10 @@ mod tests {
         );
         assert_eq!(received.prefix, "in/");
         assert_eq!(received.timeout, Some(Duration::from_secs(5)));
-        assert!(received.key.is_empty(), "the key is the Location's secret");
+        assert!(
+            received.presenting.is_none(),
+            "the key is the Location's secret"
+        );
         let Err(refused) = AzureBlobTransport::open(endpoint, Applies::Send, &given[..1]) else {
             panic!("the container is required");
         };
@@ -437,9 +476,8 @@ mod tests {
         let location = format!("azure-blob://http://{address}");
         let near = AzureBlobTransport::open(&location, Applies::Send, &given)
             .expect("built")
-            .with_key(KEY)
             .timing_out_after(Duration::from_secs(2));
-        let far_end = serve(near.session().expect("base64"), listener, 3);
+        let far_end = serve(near.session(), listener, 3);
         let (own, message) = (AzureBlobTransport::own_target(&location), "0199f0a1-7c2e");
         for name in [Some("1.edi"), Some("2.edi"), None] {
             let context = received_as(name);
@@ -480,11 +518,11 @@ mod tests {
     #[test]
     fn a_blob_is_got_when_read_deleted_when_accepted_and_left_when_refused_or_failed() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let near = node(&format!("http://{address}"), KEY);
+        let near = node(&format!("http://{address}"));
         // Three puts; a list, three claims, the one get read, its delete,
         // its claim's, the other two claims'; a list, a claim, a get, a
         // delete, its claim's; a list to see what is left.
-        let far_end = serve(near.session().expect("base64"), listener, 18);
+        let far_end = serve(near.session(), listener, 18);
         near.send("in/1.edi", b"UNA:+.? '").expect("a name alone");
         near.send("azure-blob://orders/in/2.edi", b"")
             .expect("a full target");
@@ -570,7 +608,7 @@ mod tests {
     fn one_receives_of(first: &NodeStart, second: &NodeStart) {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let on = |built_on: &NodeStart| {
-            node(&format!("http://{address}"), KEY)
+            node(&format!("http://{address}"))
                 .on_node(built_on)
                 .expect("on its node")
         };
@@ -578,7 +616,7 @@ mod tests {
         // A put; the first's list and claim; the second's list, and its
         // read of the claim it finds as it starts; the first's get, delete
         // and its claim's; the second's list.
-        let far_end = serve(first.session().expect("base64"), listener, 9);
+        let far_end = serve(first.session(), listener, 9);
         first.send("in/1.edi", b"once").expect("put");
         let won = first.receive().expect("listed");
         assert!(second.receive().expect("listed").is_empty(), "held");
@@ -605,10 +643,10 @@ mod tests {
     #[test]
     fn a_refused_blob_is_not_received_again_until_it_is_written_again() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let near = node(&format!("http://{address}"), KEY);
+        let near = node(&format!("http://{address}"));
         // A put; a list, a claim, its delete; a list; a put again; a list,
         // a claim, a get, a delete, its claim's.
-        let far_end = serve(near.session().expect("base64"), listener, 11);
+        let far_end = serve(near.session(), listener, 11);
         near.send("in/1.edi", b"first").expect("put");
         let refused = near.receive().expect("received").remove(0);
         refused
@@ -630,11 +668,11 @@ mod tests {
     #[test]
     fn a_replacement_between_read_and_acceptance_stays_for_the_next_listing() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let near = node(&format!("http://{address}"), KEY);
+        let near = node(&format!("http://{address}"));
         // A put; a list, a claim, the get read; a put again; the delete
         // refused, its claim's; a list, a claim, a get, a delete, its
         // claim's.
-        let far_end = serve(near.session().expect("base64"), listener, 12);
+        let far_end = serve(near.session(), listener, 12);
         near.send("in/1.edi", b"first").expect("put");
         let listed = near.receive().expect("listed").remove(0);
         let (_, mut body, told) = listed.into_parts();
@@ -659,10 +697,10 @@ mod tests {
     #[test]
     fn a_replacement_between_listing_and_first_read_is_not_read_under_the_old_stamp() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let near = node(&format!("http://{address}"), KEY);
+        let near = node(&format!("http://{address}"));
         // A put; a list, a claim; a put again; the get refused, its
         // claim's delete; a list, a claim, a get, a delete, its claim's.
-        let far_end = serve(near.session().expect("base64"), listener, 11);
+        let far_end = serve(near.session(), listener, 11);
         near.send("in/1.edi", b"first").expect("put");
         let listed = near.receive().expect("listed").remove(0);
         near.send("in/1.edi", b"second").expect("written again");
@@ -684,11 +722,13 @@ mod tests {
     fn a_wrong_key_is_refused_with_azures_own_status_and_code() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let far_end = serve(
-            node("http://x", KEY).session().expect("base64"),
+            node("http://x").admitting(admitting(KEY)).session(),
             listener,
             1,
         );
-        let failure = node(&format!("http://{address}"), "d3Jvbmc=")
+        let failure = node(&format!("http://{address}"))
+            .presenting(presenting("d3Jvbmc="))
+            .expect("presents")
             .send("in/1.edi", b"x")
             .expect_err("refused");
         assert!(
@@ -705,23 +745,22 @@ mod tests {
 
     #[test]
     fn a_location_presents_the_account_key_its_secret_holds() {
-        use transport::secured::Kept;
         use xcore::settings::Given;
-        let drawn = codec::base64::encode(&codec::random::array::<32>());
+        let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let far_end = serve(
-            node("http://x", &drawn).session().expect("base64"),
+            node("http://x").admitting(admitting(&drawn)).session(),
             listener,
             1,
         );
         let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let given = [text("account", "acct"), text("container", "orders")];
         let endpoint = format!("http://{address}");
-        let kept = std::sync::Arc::new(Kept::default());
+        let kept = Arc::new(Kept::default());
         let near = AzureBlobTransport::open(&endpoint, Applies::Send, &given)
             .expect("built")
             .timing_out_after(Duration::from_secs(2))
-            .secured_by(kept.secured("partner-x.blob"))
+            .presenting(kept.presenting_in("partner-x.blob", SHARED_KEY))
             .expect("Blob presents the account key");
         let unset = near.send("in/1.edi", b"x").expect_err("not set yet");
         assert!(
@@ -738,20 +777,27 @@ mod tests {
 
     #[test]
     fn blobs_are_claimed_artifacts_and_an_unreachable_endpoint_is_retryable() {
-        let near = node("http://127.0.0.1:1", KEY);
+        let near = node("http://127.0.0.1:1");
         assert!(near.claims().is_some());
         assert_eq!(near.name(), "azure-blob");
         assert!(near.directions().receives() && near.directions().sends());
         assert!(near.receive().expect_err("nothing listening").retryable);
-        let failure = node("orders.local", KEY)
-            .send("b", b"")
-            .expect_err("no scheme");
+        let failure = node("orders.local").send("b", b"").expect_err("no scheme");
         assert!(!failure.retryable);
+        let kept = Arc::new(Kept::default());
+        kept.set("partner-x.blob", xcore::SecretKind::Password, KEY);
+        let failure = node("http://x")
+            .presenting(kept.presenting("partner-x.blob"))
+            .expect("presents")
+            .send("b", b"")
+            .expect_err("in no form");
         assert!(
-            !node("http://x", "not base64!")
-                .send("b", b"")
-                .expect_err("key")
-                .retryable
+            !failure.retryable && failure.message.contains("Authorization"),
+            "never sent unsigned: {failure}"
+        );
+        assert_eq!(
+            (AzureBlobTransport::FRAMES, AzureBlobTransport::OWN),
+            (azure::signing::FRAMES, SHARED_KEY)
         );
     }
 

@@ -7,8 +7,11 @@
 //! One test in a program of its own: the allocator's count is the whole
 //! process's, so nothing runs beside it.
 
+use std::sync::Arc;
+
 use transport::loopback::LOOPBACK_TIMEOUT;
 use transport::made::Made;
+use transport::secured::Kept;
 use transport::{Configured, Transport};
 use xmip_core_transport_azure_blob::AzureBlobTransport;
 
@@ -24,10 +27,15 @@ const BOUND: usize = 1024 * 1024;
 
 #[test]
 fn a_message_far_larger_than_a_chunk_is_put_as_it_is_read_in_bounded_memory() {
+    // The account key, presented by the capability's stand-in: what signs
+    // is its mechanism's module's (ADR-0068).
+    let kept = Arc::new(Kept::default());
+    kept.set("partner-x.blob", xcore::SecretKind::Password, "c2VjcmV0");
+    let presenting = kept.presenting_in("partner-x.blob", azure::signing::SHARED_KEY);
     let sent = http::fixture::sent(LENGTH, |address, outgoing| {
         let transport = AzureBlobTransport::new(format!("http://{address}"), "acct", "orders")
-            .with_key("c2VjcmV0")
-            .timing_out_after(LOOPBACK_TIMEOUT);
+            .timing_out_after(LOOPBACK_TIMEOUT)
+            .presenting(presenting)?;
         assert!(!transport.sending().gathered(), "{:?}", transport.sending());
         transport.send_from("in/large.edi", outgoing)
     });

@@ -27,9 +27,10 @@ http = { workspace = true, optional = true }
 # Percent-encoding (RFC 3986), written once for the estate, HTTP/1.1 on the
 # wire (`net::http`) and the URL an endpoint is (`net::Endpoint`).
 net = { workspace = true, optional = true }
-# Shared Key, which this crate carried with its HMAC-SHA256 and base64
-# until the owner's ruling of 2026-09-22 put what Azure speaks in the
-# Azure crate (ADR-0044).
+# What a Shared Key request carries (`azure::signing`): Shared Key itself,
+# which this crate carried until the owner's ruling of 2026-09-22 put what
+# Azure speaks in the Azure crate (ADR-0044), is its mechanism's module's,
+# reached through the presenting and admitting traits (ADR-0068).
 azure = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -37,7 +38,9 @@ azure = { workspace = true, optional = true }
 # capability's test support and never a production build (ADR-0044).
 transport = { workspace = true, features = ["test-support"] }
 # The far end a Message far larger than a chunk is put to and digested at,
-# what the process held counted (`http::fixture::sent`; open problem 38).
+# what the process held counted (`http::fixture::sent`; open problem 38),
+# and the stand-in admission a far end checks a stand-in's signature by
+# (`http::fixture::admitting`).
 http = { workspace = true, features = ["test-support"] }
 
 [features]

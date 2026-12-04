@@ -16,17 +16,23 @@
 //! <https://learn.microsoft.com/en-us/rest/api/storageservices/>:
 //! `specifying-conditional-headers-for-blob-service-operations`,
 //! `get-blob`, `delete-blob`, `put-blob` and `blob-service-error-codes`.
-//! Shared Key signs both headers (`azure::shared_key`).
+//! Shared Key signs both headers.
+//!
+//! Each request is signed by the identity the Location presents, its
+//! presenter Shared Key's module (xmip-core-authenticate-azure-shared-key,
+//! handed in by the build), through `http::signed`: dated and naming its
+//! version (`azure::signing::dated`), then signed under no scope. Until
+//! 2026-12-04 the signer was `azure::shared_key`, both sides.
 
 use std::time::Duration;
 
-use transport::Outgoing;
 use transport::error::{Result, protocol_error};
 use transport::listed::AsListed;
+use transport::{Outgoing, Presenting};
 
-use azure::shared_key::{self, Signer};
 use codec::percent::encode;
 use http::endpoint::{Body, Connections, Offer};
+use http::signed::Signer;
 use http::status;
 use net::Endpoint;
 use net::http::{Request, Response};
@@ -42,14 +48,17 @@ pub struct Client {
 
 impl Client {
     /// Speak to the Blob endpoint at `endpoint` — `http://host:port` or
-    /// `https://host:port` — as `account` with its key, base64.
+    /// `https://host:port` — as `account`, each request signed by the
+    /// identity `presenting` holds, its secret read as it is made; unsigned
+    /// where it is handed none.
     ///
     /// # Errors
-    /// Where `endpoint` is not an HTTP URL, or the key is not base64.
-    pub fn new(endpoint: &str, account: &str, key_base64: &str) -> Result<Self> {
+    /// Where `endpoint` is not an HTTP URL.
+    pub fn new(endpoint: &str, account: &str, presenting: Option<Presenting>) -> Result<Self> {
+        let endpoint = Endpoint::parse(endpoint)?;
         Ok(Self {
-            endpoint: Endpoint::parse(endpoint)?,
-            signer: Signer::new(account, key_base64)?,
+            signer: Signer::new(presenting, account, &endpoint, "azure-blob"),
+            endpoint,
             timeout: None,
             connections: Connections::new(),
         })
@@ -173,12 +182,13 @@ impl Client {
 
     /// `request`'s head signed for `body`'s length and sent, `body` written
     /// after it as it is read, and its answer as it came.
+    ///
+    /// # Errors
+    /// What the identity's presenter refuses, and where the endpoint
+    /// refused or could not be reached.
     fn exchange_from(&self, request: Request, body: &dyn Body) -> Result<Response> {
-        let signed = self.signer.sign_sized(
-            request.header("Host", &self.endpoint.authority()),
-            body.length(),
-            &shared_key::now(),
-        );
+        let dated = azure::signing::dated(request.header("Host", &self.endpoint.authority()));
+        let signed = self.signer.sign("", dated, body.length())?;
         self.connections
             .exchange_from(&self.endpoint, self.timeout, Offer::Http11, &signed, body)
     }
@@ -255,26 +265,37 @@ fn judge(response: Response) -> Result<Response> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::session::{Event, Session};
+    use azure::signing::SHARED_KEY;
     use std::assert_matches;
+    use transport::secured::Kept;
     use transport::socket;
 
-    const KEY: &str = "c2VjcmV0";
+    /// The account key the Location's secret holds, presented by the
+    /// capability's stand-in, never the mechanism's module (ADR-0068).
+    fn presenting() -> (Presenting, String) {
+        let key = Kept::drawn();
+        let kept = Arc::new(Kept::default());
+        kept.set("partner-x.blob", xcore::SecretKind::Password, &key);
+        (kept.presenting_in("partner-x.blob", SHARED_KEY), key)
+    }
 
     #[test]
     fn the_calls_reach_a_session_and_come_back_shaped_as_azure_shapes_them() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
+        let (presenting, key) = presenting();
+        let admit = http::fixture::admitting(SHARED_KEY[0], "acct", &key);
         let far_end = std::thread::spawn(move || {
-            let mut session = Session::new("acct", KEY)
-                .expect("base64")
-                .timing_out_after(Duration::from_secs(2));
+            let mut session = Session::new(Some(admit)).timing_out_after(Duration::from_secs(2));
             let events: Vec<Event> = (0..8)
                 .map(|_| session.serve_one(&listener).expect("served"))
                 .collect();
             (session, events)
         });
-        let client = Client::new(&format!("http://{address}"), "acct", KEY)
+        let client = Client::new(&format!("http://{address}"), "acct", Some(presenting))
             .expect("endpoint")
             .timing_out_after(Duration::from_secs(2));
         client
@@ -371,7 +392,6 @@ mod tests {
         let busy = Response::new(400).body(crate::xml::error("ServerBusy", "").as_bytes());
         assert!(judge(busy).expect_err("busy").retryable);
         assert!(!judge(Response::new(403)).expect_err("forbidden").retryable);
-        assert!(Client::new("orders.local", "acct", KEY).is_err());
-        assert!(Client::new("http://orders.local", "acct", "not base64!").is_err());
+        assert!(Client::new("orders.local", "acct", None).is_err());
     }
 }
